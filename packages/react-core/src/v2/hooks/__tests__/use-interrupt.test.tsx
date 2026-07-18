@@ -965,11 +965,10 @@ describe("useInterrupt", () => {
       });
     });
 
-    it("warns when resolve is called without interruptId while multiple interrupts are open", async () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    it("rejects resolve without interruptId while multiple interrupts are open", async () => {
       const INT2: Interrupt = { id: "int-2", reason: "confirmation" };
       const calls: any[] = [];
-      function WarnHarness() {
+      function MissingIdHarness() {
         useInterrupt({
           render: ({ resolve }) => {
             calls.push(resolve);
@@ -978,23 +977,92 @@ describe("useInterrupt", () => {
         });
         return null;
       }
-      render(<WarnHarness />);
+      render(<MissingIdHarness />);
       fireStandardInterrupt([INT, INT2]);
 
       const resolve = calls.at(-1)!;
-      // Call resolve without an interruptId while 2 interrupts are open.
       await act(async () => {
-        await resolve({ a: 1 });
+        await expect(resolve({ a: 1 })).rejects.toThrow(
+          /interruptId is required/i,
+        );
       });
 
-      // Warning must have fired.
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining("2 interrupts are open"),
-      );
-      // Only primary addressed — runAgent must NOT have been called yet.
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects unknown and already-addressed interrupt IDs", async () => {
+      runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+      const INT2: Interrupt = { id: "int-2", reason: "confirmation" };
+      const calls: any[] = [];
+      function StrictIdHarness() {
+        useInterrupt({
+          render: ({ resolve, cancel }) => {
+            calls.push({ resolve, cancel });
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<StrictIdHarness />);
+      fireStandardInterrupt([INT, INT2]);
+
+      const { resolve, cancel } = calls.at(-1)!;
+      await act(async () => {
+        await expect(resolve({ bad: true }, "missing-id")).rejects.toThrow(
+          /unknown interrupt id/i,
+        );
+      });
+
+      await act(async () => {
+        await resolve({ a: 1 }, "int-1");
+      });
+      await act(async () => {
+        await expect(cancel("int-1")).rejects.toThrow(/already addressed/i);
+      });
+
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("submits exactly one resume after every open interrupt is addressed once", async () => {
+      runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+      const INT2: Interrupt = { id: "int-2", reason: "confirmation" };
+      const calls: any[] = [];
+      function SingleResumeHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<SingleResumeHarness />);
+      fireStandardInterrupt([INT, INT2]);
+
+      const resolve = calls.at(-1)!;
+      await act(async () => {
+        await resolve({ a: 1 }, "int-1");
+      });
       expect(runAgentMock).not.toHaveBeenCalled();
 
-      warnSpy.mockRestore();
+      await act(async () => {
+        await resolve({ b: 2 }, "int-2");
+      });
+
+      await act(async () => {
+        await expect(resolve({ b: 3 }, "int-2")).rejects.toThrow(
+          /already addressed/i,
+        );
+      });
+
+      expect(runAgentMock).toHaveBeenCalledTimes(1);
+      expect(runAgentMock).toHaveBeenCalledWith({
+        agent: mockAgent,
+        resume: [
+          { interruptId: "int-1", status: "resolved", payload: { a: 1 } },
+          { interruptId: "int-2", status: "resolved", payload: { b: 2 } },
+        ],
+      });
     });
 
     it("does not resume an expired interrupt", async () => {

@@ -35,6 +35,8 @@ export {
   type InterruptEvent,
   type InterruptHandlerProps,
   type InterruptRenderProps,
+  type InterruptResolveFn,
+  type InterruptCancelFn,
 } from "./hooks/use-interrupt";
 export { useSuggestions } from "./hooks/use-suggestions";
 export { useConfigureSuggestions } from "./hooks/use-configure-suggestions";

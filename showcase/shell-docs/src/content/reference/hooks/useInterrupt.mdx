@@ -5,7 +5,7 @@ description: "React hook for handling agent interrupt events and resuming execut
 
 ## Overview
 
-`useInterrupt` handles agent interrupts and resumes execution with user input. It supports the **AG-UI standard interrupt flow** — `RUN_FINISHED` with `outcome.type === "interrupt"` carrying an `interrupts` array — and the legacy custom-event flow (`on_interrupt`). For standard interrupts, your `render`/`handler` receive `interrupt` (the primary one) and `interrupts` (the full open set); call `resolve(payload)` to resume or `cancel()` to cancel.
+`useInterrupt` handles agent interrupts and resumes execution with user input. It supports the **AG-UI standard interrupt flow** — `RUN_FINISHED` with `outcome.type === "interrupt"` carrying an `interrupts` array — and the legacy custom-event flow (`on_interrupt`). For standard interrupts, your `render`/`handler` receive `interrupt` (the primary one) and `interrupts` (the full open set); call `resolve(payload, interruptId?)` to resume or `cancel(interruptId?)` to cancel.
 
 By default, interrupt UI is rendered inside `<CopilotChat>` automatically. If you set `renderInChat: false`, the hook returns the element so you can place it manually.
 
@@ -17,10 +17,11 @@ By default, interrupt UI is rendered inside `<CopilotChat>` automatically. If yo
 import { useInterrupt } from "@copilotkit/react-core/v2";
 
 function useInterrupt<
-  TResult = never,
+  TResult = unknown,
   TRenderInChat extends boolean | undefined = undefined,
+  THandlerResult = unknown,
 >(
-  config: UseInterruptConfig<any, TResult, TRenderInChat>,
+  config: UseInterruptConfig<any, TResult, TRenderInChat, THandlerResult>,
 ): TRenderInChat extends false
   ? React.ReactElement | null
   : TRenderInChat extends true | undefined
@@ -30,17 +31,19 @@ function useInterrupt<
 
 ## Parameters
 
-<PropertyReference name="config" type="UseInterruptConfig<any, TResult, TRenderInChat>" required>
+<PropertyReference name="config" type="UseInterruptConfig<any, TResult, TRenderInChat, THandlerResult>" required>
   Interrupt configuration.
 
-  <PropertyReference name="render" type="(props: InterruptRenderProps<any, TResult | null>) => React.ReactElement" required>
+  <PropertyReference name="render" type="(props: InterruptRenderProps<any, THandlerResult | null, TResult>) => React.ReactElement" required>
     Render callback for interrupt UI. Called when an interrupt is available. The callback receives:
     - `event` -- interrupt event (`{ name, value }`). `value` is `any`; type-narrow in your callback as needed.
     - `interrupt` -- the primary standard `Interrupt` (`{ id, reason, message?, toolCallId?, responseSchema?, expiresAt?, metadata? }`), or `null` for legacy interrupts.
     - `interrupts` -- all open standard interrupts (empty array for legacy interrupts).
     - `result` -- inferred from `handler` return type, or `null`
-    - `resolve(payload?, interruptId?)` -- for standard interrupts, records `{ status: "resolved", payload }` for the target interrupt (defaults to the primary) and submits the resume once all open interrupts are addressed. For legacy interrupts, maps to `command.resume = payload`.
+    - `resolve(payload?, interruptId?)` -- for standard interrupts, records `{ status: "resolved", payload }` for the target interrupt and submits the resume once all open interrupts are addressed. Without a `TResult` generic, `payload` remains optional `unknown`; with `useInterrupt<TResult>`, it is required and type-checked. For legacy interrupts, maps to `command.resume = payload`.
     - `cancel(interruptId?)` -- for standard interrupts, records `{ status: "cancelled" }` for the target interrupt and submits once all open interrupts are addressed. For legacy interrupts, dismisses the pending interrupt without resuming.
+
+    With one standard interrupt, omitting `interruptId` addresses the primary interrupt. With multiple open interrupts, every `resolve`/`cancel` call must include a known `interruptId`. Missing, unknown, and already-addressed IDs reject their returned promises.
   </PropertyReference>
 
 <PropertyReference
@@ -127,12 +130,20 @@ function SidePanelInterrupt() {
 
 ```tsx
 function ApprovalInterrupt() {
-  useInterrupt({
+  type ApprovalDecision = Readonly<{ approved: boolean }>;
+
+  useInterrupt<ApprovalDecision>({
     render: ({ interrupt, resolve, cancel }) => (
       <div className="p-3 border rounded">
         <p>{interrupt?.message ?? "Approve this action?"}</p>
         <div className="mt-2 flex gap-2">
-          <button onClick={() => resolve({ approved: true })}>Approve</button>
+          <button
+            onClick={() =>
+              interrupt && resolve({ approved: true }, interrupt.id)
+            }
+          >
+            Approve
+          </button>
           <button onClick={() => cancel()}>Cancel</button>
         </div>
       </div>
@@ -145,7 +156,10 @@ function ApprovalInterrupt() {
 ## Behavior
 
 - Standard interrupts are detected from `RUN_FINISHED` (`outcome.type === "interrupt"`); legacy interrupts from `on_interrupt` custom events. Standard takes precedence if both appear in the same run.
-- `resolve`/`cancel` accumulate one response per open interrupt; the resume run starts once every open interrupt is addressed.
+- `resolve`/`cancel` accept each open interrupt ID exactly once; unknown or already-addressed IDs reject.
+- When multiple interrupts are open, omitting `interruptId` rejects instead of choosing a default.
+- The resume run starts exactly once, only after every open interrupt is addressed.
+- `useInterrupt<TResult>` makes the `resolve` payload required and type-checked. Untyped callers retain the optional `unknown` payload contract.
 - Expired interrupts (past `expiresAt`) are not resumed — the hook logs an error and clears pending state.
 - Interrupt UI is surfaced when the run finalizes.
 - Starting a new run clears pending interrupt state.

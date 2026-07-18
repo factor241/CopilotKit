@@ -12,27 +12,32 @@ export interface InterruptEvent<TValue = unknown> {
  * Resolve the agent with user input for an interrupt.
  *
  * - Standard interrupts: records `{ status: "resolved", payload }` for the target
- *   interrupt (defaults to the primary one). Resumes once every open interrupt is
- *   addressed; returns the resume run result, or `void` while still awaiting others.
+ *   interrupt. When multiple interrupts are open, `interruptId` is required.
+ *   Resumes once every open interrupt is addressed exactly once; returns the
+ *   resume run result, or `void` while still awaiting others.
  * - Legacy interrupts: resumes immediately via `command.resume = payload`.
+ * - Supplying `TResult` makes `payload` required and type-checked. The default
+ *   remains an optional `unknown` payload for backward compatibility.
  */
-export type InterruptResolveFn = (
-  payload?: unknown,
-  interruptId?: string,
+export type InterruptResolveFn<TResult = unknown> = (
+  ...args: unknown extends TResult
+    ? [payload?: TResult, interruptId?: string]
+    : [payload: TResult, interruptId?: string]
 ) => Promise<RunAgentResult | void>;
 
 /**
  * Cancel an interrupt.
  *
  * - Standard interrupts: records `{ status: "cancelled" }` for the target interrupt
- *   (defaults to the primary one), then resumes once all are addressed.
+ *   (defaults to the primary one when only one is open), then resumes once all
+ *   are addressed. When multiple interrupts are open, `interruptId` is required.
  * - Legacy interrupts: dismisses the pending interrupt without resuming.
  */
 export type InterruptCancelFn = (
   interruptId?: string,
 ) => Promise<RunAgentResult | void>;
 
-export interface InterruptHandlerProps<TValue = unknown> {
+export interface InterruptHandlerProps<TValue = unknown, TResult = unknown> {
   /**
    * Legacy event shape (`{ name, value }`). Always present for back-compat: for
    * standard interrupts, `value` is the primary `Interrupt` and `name` is `"on_interrupt"`.
@@ -43,15 +48,19 @@ export interface InterruptHandlerProps<TValue = unknown> {
   interrupt: Interrupt | null;
   /** All open standard interrupts (empty array for legacy interrupts). */
   interrupts: Interrupt[];
-  resolve: InterruptResolveFn;
+  resolve: InterruptResolveFn<TResult>;
   cancel: InterruptCancelFn;
 }
 
-export interface InterruptRenderProps<TValue = unknown, TResult = unknown> {
+export interface InterruptRenderProps<
+  TValue = unknown,
+  THandlerResult = unknown,
+  TResult = unknown,
+> {
   event: InterruptEvent<TValue>;
   interrupt: Interrupt | null;
   interrupts: Interrupt[];
-  result: TResult;
-  resolve: InterruptResolveFn;
+  result: THandlerResult;
+  resolve: InterruptResolveFn<TResult>;
   cancel: InterruptCancelFn;
 }

@@ -14,7 +14,11 @@ export type { AgentContextInput, JsonSerializable } from "./use-agent-context";
 export { useSuggestions } from "./use-suggestions";
 export { useConfigureSuggestions } from "./use-configure-suggestions";
 export { useInterrupt } from "./use-interrupt";
-export type { UseInterruptConfig } from "./use-interrupt";
+export type {
+  UseInterruptConfig,
+  InterruptResolveFn,
+  InterruptCancelFn,
+} from "./use-interrupt";
 export { useThreads } from "./use-threads";
 export type { Thread, UseThreadsInput, UseThreadsResult } from "./use-threads";
 export { useMemories } from "./use-memories";

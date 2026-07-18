@@ -25,6 +25,8 @@ export type {
   InterruptEvent,
   InterruptRenderProps,
   InterruptHandlerProps,
+  InterruptResolveFn,
+  InterruptCancelFn,
   Interrupt,
 };
 
@@ -43,9 +45,9 @@ type PendingInterrupt =
   | { kind: "legacy"; event: InterruptEvent }
   | { kind: "standard"; interrupts: Interrupt[] };
 
-type InterruptHandlerFn<TValue, TResult> = (
-  props: InterruptHandlerProps<TValue>,
-) => TResult | PromiseLike<TResult>;
+type InterruptHandlerFn<TValue, TResult, THandlerResult> = (
+  props: InterruptHandlerProps<TValue, TResult>,
+) => THandlerResult | PromiseLike<THandlerResult>;
 
 type InterruptResultFromHandler<THandler> = THandler extends (
   ...args: never[]
@@ -55,9 +57,10 @@ type InterruptResultFromHandler<THandler> = THandler extends (
     : TResult | null
   : null;
 
-type InterruptResult<TValue, TResult> = InterruptResultFromHandler<
-  InterruptHandlerFn<TValue, TResult>
->;
+type InterruptResult<TValue, TResult, THandlerResult> =
+  InterruptResultFromHandler<
+    InterruptHandlerFn<TValue, TResult, THandlerResult>
+  >;
 
 type InterruptRenderInChat = boolean | undefined;
 
@@ -87,7 +90,11 @@ function toLegacyEvent(pending: PendingInterrupt): InterruptEvent {
 /**
  * Configuration options for `useInterrupt`.
  */
-interface UseInterruptConfigBase<TValue = unknown, TResult = never> {
+interface UseInterruptConfigBase<
+  TValue = unknown,
+  TResult = unknown,
+  THandlerResult = never,
+> {
   /**
    * Render function for the interrupt UI.
    *
@@ -95,14 +102,18 @@ interface UseInterruptConfigBase<TValue = unknown, TResult = never> {
    * Call `resolve(payload)` to resume with user input, or `cancel()` to cancel.
    */
   render: (
-    props: InterruptRenderProps<TValue, InterruptResult<TValue, TResult>>,
+    props: InterruptRenderProps<
+      TValue,
+      InterruptResult<TValue, TResult, THandlerResult>,
+      TResult
+    >,
   ) => React.ReactElement;
   /**
    * Optional pre-render handler invoked when an interrupt is received.
    * Return a sync or async value to expose as `result` in `render`.
    * Rejecting/throwing falls back to `result = null`.
    */
-  handler?: InterruptHandlerFn<TValue, TResult>;
+  handler?: InterruptHandlerFn<TValue, TResult, THandlerResult>;
   /**
    * Optional predicate to filter which interrupts this hook handles.
    * Receives the legacy-compatible event (for standard interrupts, `value` is
@@ -115,33 +126,37 @@ interface UseInterruptConfigBase<TValue = unknown, TResult = never> {
 
 export interface UseInterruptInChatConfig<
   TValue = unknown,
-  TResult = never,
-> extends UseInterruptConfigBase<TValue, TResult> {
+  TResult = unknown,
+  THandlerResult = never,
+> extends UseInterruptConfigBase<TValue, TResult, THandlerResult> {
   /** When true (default), the interrupt UI renders inside `<CopilotChat>` automatically. */
   renderInChat?: true;
 }
 
 export interface UseInterruptExternalConfig<
   TValue = unknown,
-  TResult = never,
-> extends UseInterruptConfigBase<TValue, TResult> {
+  TResult = unknown,
+  THandlerResult = never,
+> extends UseInterruptConfigBase<TValue, TResult, THandlerResult> {
   /** When false, the hook returns the interrupt element so you can place it yourself. */
   renderInChat: false;
 }
 
 export interface UseInterruptDynamicConfig<
   TValue = unknown,
-  TResult = never,
-> extends UseInterruptConfigBase<TValue, TResult> {
+  TResult = unknown,
+  THandlerResult = never,
+> extends UseInterruptConfigBase<TValue, TResult, THandlerResult> {
   /** Dynamic boolean mode. When non-literal, return type is a union. */
   renderInChat: boolean;
 }
 
 export type UseInterruptConfig<
   TValue = unknown,
-  TResult = never,
+  TResult = unknown,
   TRenderInChat extends InterruptRenderInChat = undefined,
-> = UseInterruptConfigBase<TValue, TResult> & {
+  THandlerResult = never,
+> = UseInterruptConfigBase<TValue, TResult, THandlerResult> & {
   /** When true (default), the interrupt UI renders inside `<CopilotChat>` automatically. */
   renderInChat?: TRenderInChat;
 };
@@ -153,20 +168,28 @@ export type UseInterruptConfig<
  * `outcome.type === "interrupt"`) and the legacy custom-event flow
  * (`on_interrupt`). For standard interrupts, `render` receives `interrupt`
  * (the primary one) and `interrupts` (the full open set); call `resolve(payload)`
- * to resume or `cancel()` to cancel. Resuming addresses the targeted interrupt
- * and, once every open interrupt is addressed, submits a single spec `resume`
- * array via `copilotkit.runAgent`.
+ * to resume or `cancel()` to cancel. When multiple interrupts are open, pass
+ * their IDs explicitly. Each ID can be addressed once, and only the complete
+ * response set submits one spec `resume` array via `copilotkit.runAgent`.
  *
  * - `renderInChat: true` (default): the element is published into `<CopilotChat>`; returns `void`.
  * - `renderInChat: false`: the hook returns the interrupt element for manual placement.
  *
  * @example
  * ```tsx
- * useInterrupt({
+ * type ApprovalDecision = Readonly<{ approved: boolean }>;
+ *
+ * useInterrupt<ApprovalDecision>({
  *   render: ({ interrupt, resolve, cancel }) => (
  *     <div>
  *       <p>{interrupt?.message}</p>
- *       <button onClick={() => resolve({ approved: true })}>Approve</button>
+ *       <button
+ *         onClick={() =>
+ *           interrupt && resolve({ approved: true }, interrupt.id)
+ *         }
+ *       >
+ *         Approve
+ *       </button>
  *       <button onClick={() => cancel()}>Cancel</button>
  *     </div>
  *   ),
@@ -175,10 +198,11 @@ export type UseInterruptConfig<
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function useInterrupt<
-  TResult = never,
+  TResult = unknown,
   TRenderInChat extends InterruptRenderInChat = undefined,
+  THandlerResult = unknown,
 >(
-  config: UseInterruptConfig<any, TResult, TRenderInChat>,
+  config: UseInterruptConfig<any, TResult, TRenderInChat, THandlerResult>,
 ): UseInterruptReturn<TRenderInChat> {
   /* eslint-enable @typescript-eslint/no-explicit-any */
   const { copilotkit } = useCopilotKit();
@@ -188,10 +212,11 @@ export function useInterrupt<
   pendingRef.current = pending;
   const [handlerResult, setHandlerResult] =
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    useState<InterruptResult<any, TResult>>(null);
+    useState<InterruptResult<any, TResult, THandlerResult>>(null);
 
   // Accumulated per-interrupt responses for the current standard interrupt set.
   const responsesRef = useRef<Record<string, ResumeResponse>>({});
+  const resumeSubmittedRef = useRef(false);
 
   useEffect(() => {
     let localLegacy: InterruptEvent | null = null;
@@ -212,14 +237,30 @@ export function useInterrupt<
         localLegacy = null;
         localStandard = null;
         responsesRef.current = {};
+        resumeSubmittedRef.current = false;
+        pendingRef.current = null;
         setPending(null);
       },
       onRunFinalized: () => {
         // Standard wins if both somehow appear for one run.
         if (localStandard && localStandard.length > 0) {
-          setPending({ kind: "standard", interrupts: localStandard });
+          const nextPending: PendingInterrupt = {
+            kind: "standard",
+            interrupts: localStandard,
+          };
+          responsesRef.current = {};
+          resumeSubmittedRef.current = false;
+          pendingRef.current = nextPending;
+          setPending(nextPending);
         } else if (localLegacy) {
-          setPending({ kind: "legacy", event: localLegacy });
+          const nextPending: PendingInterrupt = {
+            kind: "legacy",
+            event: localLegacy,
+          };
+          responsesRef.current = {};
+          resumeSubmittedRef.current = false;
+          pendingRef.current = nextPending;
+          setPending(nextPending);
         }
         localLegacy = null;
         localStandard = null;
@@ -228,6 +269,8 @@ export function useInterrupt<
         localLegacy = null;
         localStandard = null;
         responsesRef.current = {};
+        resumeSubmittedRef.current = false;
+        pendingRef.current = null;
         setPending(null);
       },
     });
@@ -242,17 +285,26 @@ export function useInterrupt<
       const allAddressed = interrupts.every((i) => responsesRef.current[i.id]);
       if (!allAddressed) return;
 
+      if (resumeSubmittedRef.current) {
+        throw new Error(
+          "[CopilotKit] useInterrupt: the resume for this interrupt set was already submitted.",
+        );
+      }
+
       const expired = interrupts.find((i) => isInterruptExpired(i));
       if (expired) {
         console.error(
           `[CopilotKit] useInterrupt: interrupt ${expired.id} expired at ${expired.expiresAt}; not resuming.`,
         );
         responsesRef.current = {};
+        resumeSubmittedRef.current = false;
+        pendingRef.current = null;
         setPending(null);
         return;
       }
 
       const resume = buildResumeArray(interrupts, responsesRef.current);
+      resumeSubmittedRef.current = true;
 
       // Persist each resolution as a tool-result message so the conversation
       // stays well-formed on later turns. The interrupt run left the tool call
@@ -276,7 +328,6 @@ export function useInterrupt<
         } as Message);
       }
 
-      responsesRef.current = {};
       try {
         return await copilotkit.runAgent({ agent, resume });
       } catch (err) {
@@ -284,6 +335,9 @@ export function useInterrupt<
           "[CopilotKit] useInterrupt resolve: runAgent rejected; clearing pending + rethrowing",
           err,
         );
+        responsesRef.current = {};
+        resumeSubmittedRef.current = false;
+        pendingRef.current = null;
         setPending(null);
         throw err;
       }
@@ -291,10 +345,14 @@ export function useInterrupt<
     [agent, copilotkit],
   );
 
-  const resolve: InterruptResolveFn = useCallback(
-    async (payload, interruptId) => {
+  const resolve = useCallback(
+    async (payload: TResult | undefined, interruptId?: string) => {
       const current = pendingRef.current;
-      if (!current) return;
+      if (!current) {
+        throw new Error(
+          "[CopilotKit] useInterrupt: there is no open interrupt to resolve.",
+        );
+      }
 
       if (current.kind === "legacy") {
         try {
@@ -309,45 +367,73 @@ export function useInterrupt<
             "[CopilotKit] useInterrupt resolve: runAgent rejected; clearing pending + rethrowing",
             err,
           );
+          responsesRef.current = {};
+          resumeSubmittedRef.current = false;
+          pendingRef.current = null;
           setPending(null);
           throw err;
         }
       }
 
       if (current.interrupts.length > 1 && interruptId === undefined) {
-        console.warn(
-          `[CopilotKit] useInterrupt: resolve()/cancel() called without an interruptId while ${current.interrupts.length} interrupts are open; defaulting to the first. Pass an interruptId to address a specific interrupt.`,
+        throw new Error(
+          `[CopilotKit] useInterrupt: interruptId is required while ${current.interrupts.length} interrupts are open.`,
         );
       }
       const id = interruptId ?? current.interrupts[0]?.id;
-      if (!id) return;
+      if (!id || !current.interrupts.some((interrupt) => interrupt.id === id)) {
+        throw new Error(
+          `[CopilotKit] useInterrupt: unknown interrupt id "${String(id)}".`,
+        );
+      }
+      if (Object.hasOwn(responsesRef.current, id)) {
+        throw new Error(
+          `[CopilotKit] useInterrupt: interrupt id "${id}" is already addressed.`,
+        );
+      }
       responsesRef.current[id] = { status: "resolved", payload };
       return submitStandardIfComplete(current.interrupts);
     },
     [agent, copilotkit, submitStandardIfComplete],
-  );
+  ) as InterruptResolveFn<TResult>;
 
   const cancel: InterruptCancelFn = useCallback(
     async (interruptId) => {
       const current = pendingRef.current;
-      if (!current) return;
+      if (!current) {
+        throw new Error(
+          "[CopilotKit] useInterrupt: there is no open interrupt to cancel.",
+        );
+      }
 
       if (current.kind === "legacy") {
         // Legacy interrupts have no cancel semantics; dismiss without resuming.
         console.warn(
           "[CopilotKit] useInterrupt: cancel() is not supported for legacy on_interrupt interrupts; dismissing.",
         );
+        responsesRef.current = {};
+        resumeSubmittedRef.current = false;
+        pendingRef.current = null;
         setPending(null);
         return;
       }
 
       if (current.interrupts.length > 1 && interruptId === undefined) {
-        console.warn(
-          `[CopilotKit] useInterrupt: resolve()/cancel() called without an interruptId while ${current.interrupts.length} interrupts are open; defaulting to the first. Pass an interruptId to address a specific interrupt.`,
+        throw new Error(
+          `[CopilotKit] useInterrupt: interruptId is required while ${current.interrupts.length} interrupts are open.`,
         );
       }
       const id = interruptId ?? current.interrupts[0]?.id;
-      if (!id) return;
+      if (!id || !current.interrupts.some((interrupt) => interrupt.id === id)) {
+        throw new Error(
+          `[CopilotKit] useInterrupt: unknown interrupt id "${String(id)}".`,
+        );
+      }
+      if (Object.hasOwn(responsesRef.current, id)) {
+        throw new Error(
+          `[CopilotKit] useInterrupt: interrupt id "${id}" is already addressed.`,
+        );
+      }
       responsesRef.current[id] = { status: "cancelled" };
       return submitStandardIfComplete(current.interrupts);
     },

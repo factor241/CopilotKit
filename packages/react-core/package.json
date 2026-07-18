@@ -1,6 +1,6 @@
 {
   "name": "@copilotkit/react-core",
-  "version": "1.63.1",
+  "version": "1.63.1-ketos.1",
   "private": false,
   "keywords": [
     "ai",
@@ -64,6 +64,7 @@
     "size:headline": "node scripts/measure-copilotchat.mjs",
     "compat-check": "es-check es2022 --module 'dist/**/!(*.umd).{mjs,cjs,js}' && es-check es2020 'dist/**/*.umd.js'",
     "dev": "tsdown --watch",
+    "pack:deterministic": "node scripts/pack-deterministic.mjs",
     "test": "vitest run && pnpm run test:scripts",
     "test:scripts": "node --test scripts/__tests__/measure-copilotchat.test.mjs",
     "test:watch": "vitest",
