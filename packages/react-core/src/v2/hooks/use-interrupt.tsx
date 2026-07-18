@@ -439,7 +439,8 @@ export function useInterrupt<
         });
       } catch (err) {
         const rollbackMessageIds = toolMessageIds;
-        let messageRollbackError: unknown = null;
+        let messageRollbackFailed = false;
+        let messageRollbackError: unknown;
         if (rollbackMessageIds && rollbackMessageIds.size > 0) {
           try {
             current.agent.setMessages(
@@ -448,10 +449,11 @@ export function useInterrupt<
               ),
             );
           } catch (rollbackError) {
+            messageRollbackFailed = true;
             messageRollbackError = rollbackError;
           }
         }
-        if (messageRollbackError) {
+        if (messageRollbackFailed) {
           const failure = new AggregateError(
             [err, messageRollbackError],
             "[CopilotKit] useInterrupt: resume failed and tool-result message rollback failed; retry is disabled.",
