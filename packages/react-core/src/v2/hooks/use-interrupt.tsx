@@ -439,6 +439,7 @@ export function useInterrupt<
         });
       } catch (err) {
         const rollbackMessageIds = toolMessageIds;
+        let messageRollbackError: unknown = null;
         if (rollbackMessageIds && rollbackMessageIds.size > 0) {
           try {
             current.agent.setMessages(
@@ -447,11 +448,20 @@ export function useInterrupt<
               ),
             );
           } catch (rollbackError) {
-            console.error(
-              "[CopilotKit] useInterrupt: failed to roll back tool-result messages.",
-              rollbackError,
-            );
+            messageRollbackError = rollbackError;
           }
+        }
+        if (messageRollbackError) {
+          const failure = new AggregateError(
+            [err, messageRollbackError],
+            "[CopilotKit] useInterrupt: resume failed and tool-result message rollback failed; retry is disabled.",
+            { cause: err },
+          );
+          console.error(
+            "[CopilotKit] useInterrupt: resume transaction failed closed because tool-result rollback failed.",
+            failure,
+          );
+          throw failure;
         }
         console.error(
           "[CopilotKit] useInterrupt: resume transaction failed; rolled back for retry.",

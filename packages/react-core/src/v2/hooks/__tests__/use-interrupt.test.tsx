@@ -1487,6 +1487,69 @@ describe("useInterrupt", () => {
       errorSpy.mockRestore();
     });
 
+    it("fails closed when tool-result message rollback itself fails", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const runError = new Error("resume failed");
+      const rollbackError = new Error("message rollback failed");
+      runAgentMock
+        .mockRejectedValueOnce(runError)
+        .mockResolvedValueOnce({ result: undefined, newMessages: [] });
+      vi.mocked(
+        mockAgent.setMessages as ReturnType<typeof vi.fn>,
+      ).mockImplementation(() => {
+        throw rollbackError;
+      });
+      const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+      function TransactionHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<TransactionHarness />);
+      fireStandardInterrupt([
+        {
+          id: "tool",
+          reason: "tool approval",
+          toolCallId: "call-1",
+        },
+      ]);
+      const resolve = calls.at(-1)!;
+
+      let failure: unknown;
+      await act(async () => {
+        try {
+          await resolve({ approved: true });
+        } catch (error) {
+          failure = error;
+        }
+      });
+      expect(failure).toBeInstanceOf(AggregateError);
+      expect((failure as AggregateError).errors).toEqual([
+        runError,
+        rollbackError,
+      ]);
+
+      await act(async () => {
+        await expect(resolve({ approved: false })).rejects.toThrow(
+          /already addressed|already submitted/i,
+        );
+      });
+      expect(runAgentMock).toHaveBeenCalledTimes(1);
+      expect(mockAgent.addMessage).toHaveBeenCalledTimes(1);
+      expect(mockAgent.messages).toEqual([
+        expect.objectContaining({
+          role: "tool",
+          toolCallId: "call-1",
+          content: JSON.stringify({ approved: true }),
+        }),
+      ]);
+      errorSpy.mockRestore();
+    });
+
     it("does not let an older rejected transaction clear a replacement set", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       let rejectOldRun: ((error: Error) => void) | undefined;
