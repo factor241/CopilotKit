@@ -19,11 +19,17 @@ export interface InterruptEvent<TValue = unknown> {
  * - Supplying `TResult` makes `payload` required and type-checked. The default
  *   remains an optional `unknown` payload for backward compatibility.
  */
-export type InterruptResolveFn<TResult = unknown> = (
-  ...args: unknown extends TResult
-    ? [payload?: TResult, interruptId?: string]
-    : [payload: TResult, interruptId?: string]
+type ExactInterruptPayload<TResult, TPayload extends TResult> = TPayload &
+  Record<Exclude<keyof TPayload, keyof TResult>, never>;
+
+type TypedInterruptResolveFn<TResult> = <TPayload extends TResult>(
+  payload: ExactInterruptPayload<TResult, TPayload>,
+  interruptId?: string,
 ) => Promise<RunAgentResult | void>;
+
+export type InterruptResolveFn<TResult = unknown> = unknown extends TResult
+  ? (payload?: TResult, interruptId?: string) => Promise<RunAgentResult | void>
+  : TypedInterruptResolveFn<TResult>;
 
 /**
  * Cancel an interrupt.

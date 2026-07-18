@@ -48,11 +48,11 @@ function useInterrupt<
 
 <PropertyReference
   name="handler"
-  type="(props: InterruptHandlerProps) => TResult | PromiseLike<TResult>"
+  type="(props: InterruptHandlerProps<any, TResult>) => THandlerResult | PromiseLike<THandlerResult>"
 >
   Optional preprocessing callback. Runs before rendering and can return sync or
-  async data that is exposed as `result` in `render`. `TResult` is automatically
-  inferred from the handler's return type. If the handler throws/rejects,
+  async data that is exposed as `result` in `render`. `TResult` is the payload
+  accepted by `resolve`; `THandlerResult` is the handler's return value. If the handler throws/rejects,
   `result` is `null`.
 </PropertyReference>
 
@@ -107,7 +107,10 @@ function ApprovalInterrupt() {
 
 ```tsx
 function SidePanelInterrupt() {
-  const element = useInterrupt({
+  type PanelDecision = Readonly<{ accepted: boolean }>;
+  type PanelPreparation = Readonly<{ label: string }>;
+
+  const element = useInterrupt<PanelDecision, false, PanelPreparation>({
     renderInChat: false,
     enabled: (event) => event.value.startsWith("approval:"),
     handler: async ({ event }) => ({ label: event.value.toUpperCase() }),
@@ -164,7 +167,7 @@ function ApprovalInterrupt() {
 - Interrupt UI is surfaced when the run finalizes.
 - Starting a new run clears pending interrupt state.
 - `event.value` is `any` -- type-narrow in your callbacks as needed.
-- `render.result` is inferred from `handler` return type and is always `TResult | null`.
+- `render.result` is the handler return value and is always `THandlerResult | null`; it is independent from the `TResult` payload accepted by `resolve`.
 - If `handler` throws or rejects, `result` is set to `null`.
 
 ## Related

@@ -1,21 +1,18 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
-  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { gzipSync } from "node:zlib";
+import { createDeterministicTarGzip } from "./deterministic-tar.mjs";
 
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -114,38 +111,16 @@ writeFileSync(
 );
 
 const files = collectFiles(stagingDirectory);
-const timestamp = new Date(sourceDateEpoch * 1000);
-for (const file of files) {
-  const absolutePath = path.join(stagingDirectory, file);
-  const stat = lstatSync(absolutePath);
-  if (!stat.isSymbolicLink()) {
-    utimesSync(absolutePath, timestamp, timestamp);
-    chmodSync(absolutePath, stat.mode);
-  }
-}
+const archiveEntries = files.map((file) => ({
+  path: file,
+  content: readFileSync(path.join(stagingDirectory, file)),
+}));
 
 mkdirSync(outputDirectory, { recursive: true });
 const temporaryArchive = path.join(temporaryRoot, archiveName);
-const temporaryTar = path.join(temporaryRoot, `${archiveName}.tar`);
-run(
-  "tar",
-  [
-    "-cf",
-    temporaryTar,
-    "--format",
-    "ustar",
-    "--no-xattrs",
-    "-C",
-    stagingDirectory,
-    ...files,
-  ],
-  {
-    env: { ...process.env, COPYFILE_DISABLE: "1" },
-  },
-);
 writeFileSync(
   temporaryArchive,
-  gzipSync(readFileSync(temporaryTar), { level: 9 }),
+  createDeterministicTarGzip(archiveEntries, { sourceDateEpoch }),
 );
 
 const outputArchive = path.join(outputDirectory, archiveName);

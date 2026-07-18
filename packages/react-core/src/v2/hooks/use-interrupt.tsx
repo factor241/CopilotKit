@@ -7,6 +7,7 @@ import React, {
 } from "react";
 import {
   buildResumeArray,
+  InterruptSchema,
   isInterruptExpired,
   randomUUID,
 } from "@ag-ui/client";
@@ -37,13 +38,22 @@ type ResumeResponse =
   | { status: "resolved"; payload?: unknown }
   | { status: "cancelled" };
 
+type ActiveAgent = ReturnType<typeof useAgent>["agent"];
+type ActiveCopilotKit = ReturnType<typeof useCopilotKit>["copilotkit"];
+
+interface PendingInterruptOwner {
+  generation: number;
+  agent: ActiveAgent;
+  copilotkit: ActiveCopilotKit;
+}
+
 /**
  * Normalized pending interrupt. `legacy` carries the custom-event payload;
  * `standard` carries the AG-UI `outcome:"interrupt"` interrupts array.
  */
 type PendingInterrupt =
-  | { kind: "legacy"; event: InterruptEvent }
-  | { kind: "standard"; interrupts: Interrupt[] };
+  | (PendingInterruptOwner & { kind: "legacy"; event: InterruptEvent })
+  | (PendingInterruptOwner & { kind: "standard"; interrupts: Interrupt[] });
 
 type InterruptHandlerFn<TValue, TResult, THandlerResult> = (
   props: InterruptHandlerProps<TValue, TResult>,
@@ -70,6 +80,43 @@ type UseInterruptReturn<TRenderInChat extends InterruptRenderInChat> =
     : TRenderInChat extends true | undefined
       ? void
       : React.ReactElement | null | void;
+
+const NO_STANDARD_INTERRUPT_SET = Symbol("no-standard-interrupt-set");
+
+function emptyResponses(): Record<string, ResumeResponse> {
+  return Object.create(null) as Record<string, ResumeResponse>;
+}
+
+function cloneResponses(
+  responses: Record<string, ResumeResponse>,
+): Record<string, ResumeResponse> {
+  return Object.assign(emptyResponses(), responses);
+}
+
+/** Validate untrusted runtime input before it can reach user render/handler code. */
+function parseInterruptSet(value: unknown): Interrupt[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("the interrupt set must be a non-empty array");
+  }
+
+  const ids = new Set<string>();
+  return value.map((candidate, index) => {
+    const parsed = InterruptSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new Error(
+        `interrupt entry ${index} is malformed: ${parsed.error.message}`,
+      );
+    }
+    if (parsed.data.id.trim().length === 0) {
+      throw new Error(`interrupt entry ${index} has an empty id`);
+    }
+    if (ids.has(parsed.data.id)) {
+      throw new Error(`interrupt id "${parsed.data.id}" is duplicated`);
+    }
+    ids.add(parsed.data.id);
+    return parsed.data;
+  });
+}
 
 export function isPromiseLike<TValue>(
   value: TValue | PromiseLike<TValue>,
@@ -208,19 +255,33 @@ export function useInterrupt<
   const { copilotkit } = useCopilotKit();
   const { agent } = useAgent({ agentId: config.agentId });
   const [pending, setPending] = useState<PendingInterrupt | null>(null);
-  const pendingRef = useRef(pending);
-  pendingRef.current = pending;
+  const pendingRef = useRef<PendingInterrupt | null>(null);
+  const generationRef = useRef(0);
   const [handlerResult, setHandlerResult] =
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     useState<InterruptResult<any, TResult, THandlerResult>>(null);
 
   // Accumulated per-interrupt responses for the current standard interrupt set.
-  const responsesRef = useRef<Record<string, ResumeResponse>>({});
+  const responsesRef = useRef<Record<string, ResumeResponse>>(emptyResponses());
   const resumeSubmittedRef = useRef(false);
+
+  const invalidatePending = useCallback((updateReactState = true) => {
+    generationRef.current += 1;
+    responsesRef.current = emptyResponses();
+    resumeSubmittedRef.current = false;
+    pendingRef.current = null;
+    if (updateReactState) setPending(null);
+  }, []);
 
   useEffect(() => {
     let localLegacy: InterruptEvent | null = null;
-    let localStandard: Interrupt[] | null = null;
+    let localStandard: unknown | typeof NO_STANDARD_INTERRUPT_SET =
+      NO_STANDARD_INTERRUPT_SET;
+
+    // A new agent subscription owns a new generation, even if React has not
+    // rendered anything from it yet. Controls captured from the prior owner
+    // must never address this subscription's interrupts.
+    invalidatePending();
 
     const subscription = agent.subscribe({
       onCustomEvent: ({ event }) => {
@@ -235,54 +296,86 @@ export function useInterrupt<
       },
       onRunStartedEvent: () => {
         localLegacy = null;
-        localStandard = null;
-        responsesRef.current = {};
-        resumeSubmittedRef.current = false;
-        pendingRef.current = null;
-        setPending(null);
+        localStandard = NO_STANDARD_INTERRUPT_SET;
+        invalidatePending();
       },
       onRunFinalized: () => {
         // Standard wins if both somehow appear for one run.
-        if (localStandard && localStandard.length > 0) {
-          const nextPending: PendingInterrupt = {
-            kind: "standard",
-            interrupts: localStandard,
-          };
-          responsesRef.current = {};
-          resumeSubmittedRef.current = false;
-          pendingRef.current = nextPending;
-          setPending(nextPending);
+        if (localStandard !== NO_STANDARD_INTERRUPT_SET) {
+          try {
+            const interrupts = parseInterruptSet(localStandard);
+            const nextPending: PendingInterrupt = {
+              kind: "standard",
+              interrupts,
+              generation: generationRef.current + 1,
+              agent,
+              copilotkit,
+            };
+            generationRef.current = nextPending.generation;
+            responsesRef.current = emptyResponses();
+            resumeSubmittedRef.current = false;
+            pendingRef.current = nextPending;
+            setPending(nextPending);
+          } catch (error) {
+            console.error(
+              "[CopilotKit] useInterrupt: rejected invalid interrupt set.",
+              error instanceof Error ? error : new Error(String(error)),
+            );
+            invalidatePending();
+          }
         } else if (localLegacy) {
           const nextPending: PendingInterrupt = {
             kind: "legacy",
             event: localLegacy,
+            generation: generationRef.current + 1,
+            agent,
+            copilotkit,
           };
-          responsesRef.current = {};
+          generationRef.current = nextPending.generation;
+          responsesRef.current = emptyResponses();
           resumeSubmittedRef.current = false;
           pendingRef.current = nextPending;
           setPending(nextPending);
         }
         localLegacy = null;
-        localStandard = null;
+        localStandard = NO_STANDARD_INTERRUPT_SET;
       },
       onRunFailed: () => {
         localLegacy = null;
-        localStandard = null;
-        responsesRef.current = {};
-        resumeSubmittedRef.current = false;
-        pendingRef.current = null;
-        setPending(null);
+        localStandard = NO_STANDARD_INTERRUPT_SET;
+        invalidatePending();
       },
     });
 
-    return () => subscription.unsubscribe();
-  }, [agent]);
+    return () => {
+      // Do not call setState from cleanup: it also runs during unmount. The
+      // generation/ref invalidation is enough to reject every captured action.
+      invalidatePending(false);
+      subscription.unsubscribe();
+    };
+  }, [agent, copilotkit, invalidatePending]);
+
+  const getPendingForGeneration = useCallback((generation: number) => {
+    const current = pendingRef.current;
+    if (!current || current.generation !== generation) {
+      throw new Error(
+        "[CopilotKit] useInterrupt: stale interrupt controls cannot address a newer interrupt generation.",
+      );
+    }
+    return current;
+  }, []);
 
   // Submit the accumulated standard responses once all open interrupts are
-  // addressed; otherwise return void and keep waiting.
+  // addressed; otherwise return void and keep waiting. Every fallible step is
+  // inside one transaction so the same generation can retry after a failure.
   const submitStandardIfComplete = useCallback(
-    async (interrupts: Interrupt[]): Promise<RunAgentResult | void> => {
-      const allAddressed = interrupts.every((i) => responsesRef.current[i.id]);
+    async (
+      current: Extract<PendingInterrupt, { kind: "standard" }>,
+      previousResponses: Record<string, ResumeResponse>,
+    ): Promise<RunAgentResult | void> => {
+      const allAddressed = current.interrupts.every(
+        (interrupt) => responsesRef.current[interrupt.id],
+      );
       if (!allAddressed) return;
 
       if (resumeSubmittedRef.current) {
@@ -291,73 +384,83 @@ export function useInterrupt<
         );
       }
 
-      const expired = interrupts.find((i) => isInterruptExpired(i));
+      const expired = current.interrupts.find((interrupt) =>
+        isInterruptExpired(interrupt),
+      );
       if (expired) {
         console.error(
           `[CopilotKit] useInterrupt: interrupt ${expired.id} expired at ${expired.expiresAt}; not resuming.`,
         );
-        responsesRef.current = {};
-        resumeSubmittedRef.current = false;
-        pendingRef.current = null;
-        setPending(null);
+        if (pendingRef.current?.generation === current.generation) {
+          invalidatePending();
+        }
         return;
       }
 
-      const resume = buildResumeArray(interrupts, responsesRef.current);
-      resumeSubmittedRef.current = true;
-
-      // Persist each resolution as a tool-result message so the conversation
-      // stays well-formed on later turns. The interrupt run left the tool call
-      // unanswered; without recording its result here, the NEXT turn ships a
-      // dangling tool call (assistant tool-call with no tool result) and the
-      // model errors / re-calls the tool in a loop. Only standard, tool-backed
-      // interrupts carry a `toolCallId`; custom `ctx.interrupt()` ones don't and
-      // are resumed purely via the `resume` array.
-      for (const i of interrupts) {
-        if (!i.toolCallId) continue;
-        const response = responsesRef.current[i.id];
-        const content =
-          response.status === "cancelled"
-            ? { status: "cancelled" }
-            : (response.payload ?? { status: "resolved" });
-        agent.addMessage({
-          id: randomUUID(),
-          role: "tool",
-          toolCallId: i.toolCallId,
-          content: JSON.stringify(content),
-        } as Message);
-      }
-
       try {
-        return await copilotkit.runAgent({ agent, resume });
+        const resume = buildResumeArray(
+          current.interrupts,
+          responsesRef.current,
+        );
+
+        // Precompute every message before mutating the agent. This makes JSON
+        // serialization and ID-generation failures fully retryable.
+        const toolMessages: Message[] = [];
+        for (const interrupt of current.interrupts) {
+          if (!interrupt.toolCallId) continue;
+          const response = responsesRef.current[interrupt.id];
+          const content =
+            response.status === "cancelled"
+              ? { status: "cancelled" }
+              : (response.payload ?? { status: "resolved" });
+          const serialized = JSON.stringify(content);
+          if (serialized === undefined) {
+            throw new Error(
+              `[CopilotKit] useInterrupt: response for interrupt ${interrupt.id} is not JSON-serializable.`,
+            );
+          }
+          toolMessages.push({
+            id: randomUUID(),
+            role: "tool",
+            toolCallId: interrupt.toolCallId,
+            content: serialized,
+          } as Message);
+        }
+
+        resumeSubmittedRef.current = true;
+        for (const message of toolMessages) {
+          current.agent.addMessage(message);
+        }
+        return await current.copilotkit.runAgent({
+          agent: current.agent,
+          resume,
+        });
       } catch (err) {
         console.error(
-          "[CopilotKit] useInterrupt resolve: runAgent rejected; clearing pending + rethrowing",
+          "[CopilotKit] useInterrupt: resume transaction failed; rolled back for retry.",
           err,
         );
-        responsesRef.current = {};
-        resumeSubmittedRef.current = false;
-        pendingRef.current = null;
-        setPending(null);
+        if (pendingRef.current?.generation === current.generation) {
+          responsesRef.current = previousResponses;
+          resumeSubmittedRef.current = false;
+        }
         throw err;
       }
     },
-    [agent, copilotkit],
+    [invalidatePending],
   );
 
-  const resolve = useCallback(
-    async (payload: TResult | undefined, interruptId?: string) => {
-      const current = pendingRef.current;
-      if (!current) {
-        throw new Error(
-          "[CopilotKit] useInterrupt: there is no open interrupt to resolve.",
-        );
-      }
-
+  const resolveForGeneration = useCallback(
+    async (
+      generation: number,
+      payload: TResult | undefined,
+      interruptId?: string,
+    ) => {
+      const current = getPendingForGeneration(generation);
       if (current.kind === "legacy") {
         try {
-          return await copilotkit.runAgent({
-            agent,
+          return await current.copilotkit.runAgent({
+            agent: current.agent,
             forwardedProps: {
               command: { resume: payload, interruptEvent: current.event.value },
             },
@@ -367,10 +470,9 @@ export function useInterrupt<
             "[CopilotKit] useInterrupt resolve: runAgent rejected; clearing pending + rethrowing",
             err,
           );
-          responsesRef.current = {};
-          resumeSubmittedRef.current = false;
-          pendingRef.current = null;
-          setPending(null);
+          if (pendingRef.current?.generation === current.generation) {
+            invalidatePending();
+          }
           throw err;
         }
       }
@@ -391,30 +493,22 @@ export function useInterrupt<
           `[CopilotKit] useInterrupt: interrupt id "${id}" is already addressed.`,
         );
       }
+      const previousResponses = cloneResponses(responsesRef.current);
       responsesRef.current[id] = { status: "resolved", payload };
-      return submitStandardIfComplete(current.interrupts);
+      return submitStandardIfComplete(current, previousResponses);
     },
-    [agent, copilotkit, submitStandardIfComplete],
-  ) as InterruptResolveFn<TResult>;
+    [getPendingForGeneration, invalidatePending, submitStandardIfComplete],
+  );
 
-  const cancel: InterruptCancelFn = useCallback(
-    async (interruptId) => {
-      const current = pendingRef.current;
-      if (!current) {
-        throw new Error(
-          "[CopilotKit] useInterrupt: there is no open interrupt to cancel.",
-        );
-      }
-
+  const cancelForGeneration = useCallback(
+    async (generation: number, interruptId?: string) => {
+      const current = getPendingForGeneration(generation);
       if (current.kind === "legacy") {
         // Legacy interrupts have no cancel semantics; dismiss without resuming.
         console.warn(
           "[CopilotKit] useInterrupt: cancel() is not supported for legacy on_interrupt interrupts; dismissing.",
         );
-        responsesRef.current = {};
-        resumeSubmittedRef.current = false;
-        pendingRef.current = null;
-        setPending(null);
+        invalidatePending();
         return;
       }
 
@@ -434,11 +528,32 @@ export function useInterrupt<
           `[CopilotKit] useInterrupt: interrupt id "${id}" is already addressed.`,
         );
       }
+      const previousResponses = cloneResponses(responsesRef.current);
       responsesRef.current[id] = { status: "cancelled" };
-      return submitStandardIfComplete(current.interrupts);
+      return submitStandardIfComplete(current, previousResponses);
     },
-    [submitStandardIfComplete],
+    [getPendingForGeneration, invalidatePending, submitStandardIfComplete],
   );
+
+  // The callbacks handed to user code are permanently bound to the pending
+  // generation that created them. They cannot accidentally read a replacement
+  // set from pendingRef later.
+  const actions = useMemo(() => {
+    if (!pending) return null;
+    return {
+      resolve: ((payload: TResult | undefined, interruptId?: string) =>
+        resolveForGeneration(
+          pending.generation,
+          payload,
+          interruptId,
+        )) as InterruptResolveFn<TResult>,
+      cancel: ((interruptId?: string) =>
+        cancelForGeneration(
+          pending.generation,
+          interruptId,
+        )) as InterruptCancelFn,
+    };
+  }, [pending, resolveForGeneration, cancelForGeneration]);
 
   // Stabilize consumer-supplied callbacks behind refs so inline lambdas do not
   // churn the element memo identity or the handler effect.
@@ -448,10 +563,6 @@ export function useInterrupt<
   enabledRef.current = config.enabled;
   const handlerRef = useRef(config.handler);
   handlerRef.current = config.handler;
-  const resolveRef = useRef(resolve);
-  resolveRef.current = resolve;
-  const cancelRef = useRef(cancel);
-  cancelRef.current = cancel;
 
   // Predicate evaluator: a throw is treated as "disabled" (false) and logged.
   const isEnabled = (event: InterruptEvent): boolean => {
@@ -469,7 +580,7 @@ export function useInterrupt<
   };
 
   useEffect(() => {
-    if (!pending) {
+    if (!pending || !actions) {
       setHandlerResult(null);
       return;
     }
@@ -491,8 +602,8 @@ export function useInterrupt<
         event: legacyEvent,
         interrupt: pending.kind === "standard" ? pending.interrupts[0] : null,
         interrupts: pending.kind === "standard" ? pending.interrupts : [],
-        resolve: resolveRef.current,
-        cancel: cancelRef.current,
+        resolve: actions.resolve,
+        cancel: actions.cancel,
       });
     } catch (err) {
       console.error(
@@ -525,10 +636,10 @@ export function useInterrupt<
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending]);
+  }, [pending, actions]);
 
   const element = useMemo(() => {
-    if (!pending) return null;
+    if (!pending || !actions) return null;
     const legacyEvent = toLegacyEvent(pending);
     if (!isEnabled(legacyEvent)) return null;
 
@@ -537,11 +648,11 @@ export function useInterrupt<
       interrupt: pending.kind === "standard" ? pending.interrupts[0] : null,
       interrupts: pending.kind === "standard" ? pending.interrupts : [],
       result: handlerResult,
-      resolve,
-      cancel,
+      resolve: actions.resolve,
+      cancel: actions.cancel,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending, handlerResult, resolve, cancel]);
+  }, [pending, handlerResult, actions]);
 
   // Publish to core for in-chat rendering. Publish-only.
   useEffect(() => {

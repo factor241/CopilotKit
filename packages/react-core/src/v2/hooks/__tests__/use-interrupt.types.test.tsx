@@ -31,6 +31,8 @@ function TypedInterruptFixture() {
 
       void resolve({ approved: true });
       void resolve({ approved: false }, "approval-1");
+      const validDecision: ApprovalDecision = { approved: true };
+      void resolve(validDecision);
 
       // @ts-expect-error typed interrupt results are required
       void resolve();
@@ -40,6 +42,27 @@ function TypedInterruptFixture() {
       void resolve({ approved: "yes" });
       // @ts-expect-error excess object-literal fields are rejected
       void resolve({ approved: true, reason: "extra" });
+
+      const decisionVariable = { approved: true, reason: "extra" };
+      // @ts-expect-error inferred variables cannot carry undeclared fields
+      void resolve(decisionVariable);
+
+      const spreadDecision = {
+        ...validDecision,
+        reason: "extra",
+      };
+      // @ts-expect-error spreads cannot carry undeclared fields
+      void resolve(spreadDecision);
+
+      type ApprovalDecisionAlias = ApprovalDecision & {
+        reason: string;
+      };
+      const aliasedDecision: ApprovalDecisionAlias = {
+        approved: true,
+        reason: "extra",
+      };
+      // @ts-expect-error structurally assignable aliases remain exact
+      void resolve(aliasedDecision);
 
       return <></>;
     },

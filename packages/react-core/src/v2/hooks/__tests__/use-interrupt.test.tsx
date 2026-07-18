@@ -1065,6 +1065,393 @@ describe("useInterrupt", () => {
       });
     });
 
+    it("rejects resolve retained from a replaced interrupt generation", async () => {
+      runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+      const calls: Array<{ resolve: (...args: any[]) => Promise<unknown> }> =
+        [];
+      function GenerationHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push({ resolve });
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<GenerationHarness />);
+      fireStandardInterrupt([{ id: "old", reason: "confirmation" }]);
+      const staleResolve = calls.at(-1)!.resolve;
+
+      fireStandardInterrupt([{ id: "new", reason: "confirmation" }]);
+      await act(async () => {
+        await expect(staleResolve({ approved: true })).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+      });
+
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects cancel retained from a replaced interrupt generation", async () => {
+      const calls: Array<{ cancel: (...args: any[]) => Promise<unknown> }> = [];
+      function GenerationHarness() {
+        useInterrupt({
+          render: ({ cancel }) => {
+            calls.push({ cancel });
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<GenerationHarness />);
+      fireStandardInterrupt([{ id: "old", reason: "confirmation" }]);
+      const staleCancel = calls.at(-1)!.cancel;
+
+      fireStandardInterrupt([{ id: "new", reason: "confirmation" }]);
+      await act(async () => {
+        await expect(staleCancel()).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+      });
+
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("invalidates controls when a new run starts", async () => {
+      const calls: Array<{
+        resolve: (...args: any[]) => Promise<unknown>;
+        cancel: (...args: any[]) => Promise<unknown>;
+      }> = [];
+      function RunStartHarness() {
+        useInterrupt({
+          render: ({ resolve, cancel }) => {
+            calls.push({ resolve, cancel });
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<RunStartHarness />);
+      fireStandardInterrupt([INT]);
+      const stale = calls.at(-1)!;
+
+      act(() => handlers.onRunStartedEvent?.());
+      await act(async () => {
+        await expect(stale.resolve({ approved: true })).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+        await expect(stale.cancel()).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+      });
+
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("invalidates controls when the hook changes agents", async () => {
+      const calls: Array<{
+        resolve: (...args: any[]) => Promise<unknown>;
+        cancel: (...args: any[]) => Promise<unknown>;
+      }> = [];
+      function AgentHarness() {
+        useInterrupt({
+          render: ({ resolve, cancel }) => {
+            calls.push({ resolve, cancel });
+            return <></>;
+          },
+        });
+        return null;
+      }
+
+      const agentA = { ...mockAgent, id: "agent-a" };
+      const agentB = { ...mockAgent, id: "agent-b" };
+      mockUseAgent.mockReturnValue({ agent: agentA });
+      const view = render(<AgentHarness />);
+      fireStandardInterrupt([INT]);
+      const stale = calls.at(-1)!;
+
+      mockUseAgent.mockReturnValue({ agent: agentB });
+      act(() => view.rerender(<AgentHarness />));
+
+      await act(async () => {
+        await expect(stale.resolve({ approved: true })).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+        await expect(stale.cancel()).rejects.toThrow(
+          /stale interrupt controls/i,
+        );
+      });
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("invalidates controls when the hook unmounts", async () => {
+      const calls: Array<{
+        resolve: (...args: any[]) => Promise<unknown>;
+        cancel: (...args: any[]) => Promise<unknown>;
+      }> = [];
+      function UnmountHarness() {
+        useInterrupt({
+          render: ({ resolve, cancel }) => {
+            calls.push({ resolve, cancel });
+            return <></>;
+          },
+        });
+        return null;
+      }
+      const view = render(<UnmountHarness />);
+      fireStandardInterrupt([INT]);
+      const stale = calls.at(-1)!;
+      view.unmount();
+
+      await expect(stale.resolve({ approved: true })).rejects.toThrow(
+        /stale interrupt controls/i,
+      );
+      await expect(stale.cancel()).rejects.toThrow(/stale interrupt controls/i);
+      expect(runAgentMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "a duplicate ID",
+        [
+          { id: "dup", reason: "first" },
+          { id: "dup", reason: "second" },
+        ],
+      ],
+      ["an empty ID", [{ id: "", reason: "confirmation" }]],
+      ["a whitespace-only ID", [{ id: "   ", reason: "confirmation" }]],
+      ["a non-object entry", [null]],
+      ["a non-string ID", [{ id: 42, reason: "confirmation" }]],
+      ["a missing reason", [{ id: "missing-reason" }]],
+    ])(
+      "rejects a runtime interrupt set containing %s before render",
+      (_, invalidSet) => {
+        const errorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        const renderSpy = vi.fn();
+        render(<StandardHarness renderSpy={renderSpy} />);
+
+        act(() => handlers.onRunStartedEvent?.());
+        act(() => {
+          handlers.onRunFinishedEvent?.({
+            outcome: "interrupt",
+            interrupts: invalidSet as Interrupt[],
+          });
+        });
+        act(() => handlers.onRunFinalized?.());
+
+        expect(renderSpy).not.toHaveBeenCalled();
+        expect(runAgentMock).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining("rejected invalid interrupt set"),
+          expect.any(Error),
+        );
+        errorSpy.mockRestore();
+      },
+    );
+
+    it("rejects a non-array runtime interrupt set before render", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const renderSpy = vi.fn();
+      render(<StandardHarness renderSpy={renderSpy} />);
+
+      act(() => handlers.onRunStartedEvent?.());
+      act(() => {
+        handlers.onRunFinishedEvent?.({
+          outcome: "interrupt",
+          interrupts: { id: "not-an-array" } as unknown as Interrupt[],
+        });
+      });
+      act(() => handlers.onRunFinalized?.());
+
+      expect(renderSpy).not.toHaveBeenCalled();
+      expect(runAgentMock).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+
+    it.each([
+      [
+        "a circular payload",
+        () => {
+          const circular: Record<string, unknown> = {};
+          circular.self = circular;
+          return circular;
+        },
+      ],
+      ["a BigInt payload", () => ({ amount: BigInt(1) })],
+      [
+        "a throwing toJSON payload",
+        () => ({
+          toJSON() {
+            throw new Error("toJSON failed");
+          },
+        }),
+      ],
+    ])(
+      "rolls back after serializing %s so the same control can retry",
+      async (_, makePayload) => {
+        const errorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+        const toolInterrupt: Interrupt = {
+          id: "tool",
+          reason: "tool-approval",
+          toolCallId: "call-1",
+        };
+        const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+        function TransactionHarness() {
+          useInterrupt({
+            render: ({ resolve }) => {
+              calls.push(resolve);
+              return <></>;
+            },
+          });
+          return null;
+        }
+        render(<TransactionHarness />);
+        fireStandardInterrupt([toolInterrupt]);
+        const resolve = calls.at(-1)!;
+
+        await act(async () => {
+          await expect(resolve(makePayload())).rejects.toBeInstanceOf(Error);
+        });
+        expect(runAgentMock).not.toHaveBeenCalled();
+        expect(mockAgent.addMessage).not.toHaveBeenCalled();
+
+        await act(async () => {
+          await resolve({ approved: true });
+        });
+        expect(runAgentMock).toHaveBeenCalledTimes(1);
+        expect(mockAgent.addMessage).toHaveBeenCalledTimes(1);
+        errorSpy.mockRestore();
+      },
+    );
+
+    it("rolls back when addMessage throws so the same control can retry", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const addMessageError = new Error("addMessage failed");
+      vi.mocked(mockAgent.addMessage as ReturnType<typeof vi.fn>)
+        .mockImplementationOnce(() => {
+          throw addMessageError;
+        })
+        .mockImplementation(() => undefined);
+      runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+      const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+      function TransactionHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<TransactionHarness />);
+      fireStandardInterrupt([
+        {
+          id: "tool",
+          reason: "tool-approval",
+          toolCallId: "call-1",
+        },
+      ]);
+      const resolve = calls.at(-1)!;
+
+      await act(async () => {
+        await expect(resolve({ approved: true })).rejects.toBe(addMessageError);
+      });
+      expect(runAgentMock).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await resolve({ approved: false });
+      });
+      expect(runAgentMock).toHaveBeenCalledTimes(1);
+      expect(mockAgent.addMessage).toHaveBeenCalledTimes(2);
+      errorSpy.mockRestore();
+    });
+
+    it("rolls back when runAgent rejects so the same control can retry", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const runError = new Error("resume failed");
+      runAgentMock
+        .mockRejectedValueOnce(runError)
+        .mockResolvedValueOnce({ result: undefined, newMessages: [] });
+      const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+      function TransactionHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<TransactionHarness />);
+      fireStandardInterrupt([INT]);
+      const resolve = calls.at(-1)!;
+
+      await act(async () => {
+        await expect(resolve({ approved: true })).rejects.toBe(runError);
+      });
+      await act(async () => {
+        await resolve({ approved: false });
+      });
+
+      expect(runAgentMock).toHaveBeenCalledTimes(2);
+      errorSpy.mockRestore();
+    });
+
+    it("does not let an older rejected transaction clear a replacement set", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      let rejectOldRun: ((error: Error) => void) | undefined;
+      runAgentMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectOldRun = reject;
+            }),
+        )
+        .mockResolvedValueOnce({ result: undefined, newMessages: [] });
+      const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+      function TransactionHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<TransactionHarness />);
+      fireStandardInterrupt([{ id: "old", reason: "confirmation" }]);
+      const oldPromise = calls.at(-1)!({ approved: true });
+
+      fireStandardInterrupt([{ id: "new", reason: "confirmation" }]);
+      const newResolve = calls.at(-1)!;
+      const oldError = new Error("old run failed late");
+      await act(async () => {
+        rejectOldRun?.(oldError);
+        await expect(oldPromise).rejects.toBe(oldError);
+      });
+
+      await act(async () => {
+        await newResolve({ approved: false });
+      });
+      expect(runAgentMock).toHaveBeenCalledTimes(2);
+      expect(runAgentMock.mock.calls.at(-1)?.[0]).toMatchObject({
+        resume: [
+          {
+            interruptId: "new",
+            status: "resolved",
+            payload: { approved: false },
+          },
+        ],
+      });
+      errorSpy.mockRestore();
+    });
+
     it("does not resume an expired interrupt", async () => {
       const EXPIRED: Interrupt = {
         id: "int-x",
