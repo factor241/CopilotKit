@@ -1,7 +1,50 @@
-import { gzipSync } from "node:zlib";
-
 const TAR_BLOCK_SIZE = 512;
 const NORMALIZED_FILE_MODE = 0o644;
+const STORED_BLOCK_MAX_LENGTH = 0xffff;
+const GZIP_HEADER = Buffer.from([
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+]);
+
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) {
+    value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  }
+  return value >>> 0;
+});
+
+function crc32(content) {
+  let crc = 0xffffffff;
+  for (const byte of content) {
+    crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Emit DEFLATE stored blocks without relying on a native zlib implementation. */
+function createStoredGzip(content) {
+  const blocks = [GZIP_HEADER];
+  for (let offset = 0; offset < content.length; ) {
+    const length = Math.min(STORED_BLOCK_MAX_LENGTH, content.length - offset);
+    const final = offset + length === content.length;
+    const header = Buffer.alloc(5);
+    header[0] = final ? 1 : 0;
+    header.writeUInt16LE(length, 1);
+    header.writeUInt16LE(~length & 0xffff, 3);
+    blocks.push(header, content.subarray(offset, offset + length));
+    offset += length;
+  }
+
+  if (content.length === 0) {
+    blocks.push(Buffer.from([1, 0, 0, 0xff, 0xff]));
+  }
+
+  const trailer = Buffer.alloc(8);
+  trailer.writeUInt32LE(crc32(content), 0);
+  trailer.writeUInt32LE(content.length >>> 0, 4);
+  blocks.push(trailer);
+  return Buffer.concat(blocks);
+}
 
 function writeString(header, offset, length, value, field) {
   const encoded = Buffer.from(value, "utf8");
@@ -119,5 +162,5 @@ export function createDeterministicTarGzip(entries, { sourceDateEpoch }) {
   }
   blocks.push(Buffer.alloc(TAR_BLOCK_SIZE * 2));
 
-  return gzipSync(Buffer.concat(blocks), { level: 9, mtime: 0 });
+  return createStoredGzip(Buffer.concat(blocks));
 }

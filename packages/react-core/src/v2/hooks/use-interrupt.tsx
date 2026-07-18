@@ -397,6 +397,7 @@ export function useInterrupt<
         return;
       }
 
+      let toolMessageIds: Set<string> | null = null;
       try {
         const resume = buildResumeArray(
           current.interrupts,
@@ -426,6 +427,7 @@ export function useInterrupt<
             content: serialized,
           } as Message);
         }
+        toolMessageIds = new Set(toolMessages.map((message) => message.id));
 
         resumeSubmittedRef.current = true;
         for (const message of toolMessages) {
@@ -436,6 +438,21 @@ export function useInterrupt<
           resume,
         });
       } catch (err) {
+        const rollbackMessageIds = toolMessageIds;
+        if (rollbackMessageIds && rollbackMessageIds.size > 0) {
+          try {
+            current.agent.setMessages(
+              current.agent.messages.filter(
+                (message) => !rollbackMessageIds.has(message.id),
+              ),
+            );
+          } catch (rollbackError) {
+            console.error(
+              "[CopilotKit] useInterrupt: failed to roll back tool-result messages.",
+              rollbackError,
+            );
+          }
+        }
         console.error(
           "[CopilotKit] useInterrupt: resume transaction failed; rolled back for retry.",
           err,

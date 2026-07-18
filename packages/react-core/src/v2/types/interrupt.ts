@@ -19,8 +19,14 @@ export interface InterruptEvent<TValue = unknown> {
  * - Supplying `TResult` makes `payload` required and type-checked. The default
  *   remains an optional `unknown` payload for backward compatibility.
  */
-type ExactInterruptPayload<TResult, TPayload extends TResult> = TPayload &
-  Record<Exclude<keyof TPayload, keyof TResult>, never>;
+type ExactInterruptPayload<
+  TResult,
+  TPayload extends TResult,
+> = TResult extends unknown
+  ? TPayload extends TResult
+    ? TPayload & Record<Exclude<keyof TPayload, keyof TResult>, never>
+    : never
+  : never;
 
 type TypedInterruptResolveFn<TResult> = <TPayload extends TResult>(
   payload: ExactInterruptPayload<TResult, TPayload>,

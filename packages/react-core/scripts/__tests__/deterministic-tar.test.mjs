@@ -38,6 +38,46 @@ function inspectTar(tar) {
   return entries;
 }
 
+function crc32(content) {
+  let crc = 0xffffffff;
+  for (const byte of content) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function inspectStoredGzip(archive) {
+  assert.deepEqual(
+    [...archive.subarray(0, 10)],
+    [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff],
+  );
+
+  const chunks = [];
+  let offset = 10;
+  let final = false;
+  while (!final) {
+    const blockHeader = archive[offset];
+    offset += 1;
+    final = (blockHeader & 1) === 1;
+    assert.equal(blockHeader & 0xfe, 0, "deflate block must be stored");
+    const length = archive.readUInt16LE(offset);
+    const inverseLength = archive.readUInt16LE(offset + 2);
+    offset += 4;
+    assert.equal(inverseLength, ~length & 0xffff);
+    chunks.push(archive.subarray(offset, offset + length));
+    offset += length;
+  }
+
+  assert.equal(offset, archive.length - 8);
+  const content = Buffer.concat(chunks);
+  assert.equal(archive.readUInt32LE(offset), crc32(content));
+  assert.equal(archive.readUInt32LE(offset + 4), content.length >>> 0);
+  return content;
+}
+
 describe("createDeterministicTarGzip", () => {
   it("normalizes order, ownership, mode, mtime, and gzip metadata", () => {
     const sourceDateEpoch = 1_784_227_404;
@@ -89,9 +129,10 @@ describe("createDeterministicTarGzip", () => {
     );
 
     assert.deepEqual(first, second);
-    assert.deepEqual([...first.subarray(4, 8)], [0, 0, 0, 0]);
+    const storedTar = inspectStoredGzip(first);
+    assert.deepEqual(storedTar, gunzipSync(first));
 
-    const entries = inspectTar(gunzipSync(first));
+    const entries = inspectTar(storedTar);
     assert.deepEqual(
       entries.map((entry) => entry.path),
       ["package/a.txt", "package/z.txt"],

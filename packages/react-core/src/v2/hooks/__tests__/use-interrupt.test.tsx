@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useInterrupt } from "../use-interrupt";
 import { useCopilotKit } from "../../context";
 import { useAgent } from "../use-agent";
-import type { Interrupt } from "@ag-ui/client";
+import type { Interrupt, Message } from "@ag-ui/client";
 
 vi.mock("../../context", () => ({
   useCopilotKit: vi.fn(),
@@ -54,7 +54,13 @@ describe("useInterrupt", () => {
       subscribe: subscribeMock,
       id: "test-agent",
       pendingInterrupts: [] as Interrupt[],
-      addMessage: vi.fn(),
+      messages: [] as Message[],
+      addMessage: vi.fn((message: Message) => {
+        (mockAgent.messages as Message[]).push(message);
+      }),
+      setMessages: vi.fn((messages: Message[]) => {
+        mockAgent.messages = [...messages];
+      }),
     };
 
     mockUseCopilotKit.mockReturnValue({
@@ -1372,7 +1378,71 @@ describe("useInterrupt", () => {
       errorSpy.mockRestore();
     });
 
-    it("rolls back when runAgent rejects so the same control can retry", async () => {
+    it("removes an earlier tool result when a later addMessage fails", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const addMessageError = new Error("second addMessage failed");
+      let additions = 0;
+      vi.mocked(
+        mockAgent.addMessage as ReturnType<typeof vi.fn>,
+      ).mockImplementation((message: Message) => {
+        additions += 1;
+        if (additions === 2) throw addMessageError;
+        (mockAgent.messages as Message[]).push(message);
+      });
+      runAgentMock.mockResolvedValue({ result: undefined, newMessages: [] });
+      const calls: Array<(...args: any[]) => Promise<unknown>> = [];
+      function TransactionHarness() {
+        useInterrupt({
+          render: ({ resolve }) => {
+            calls.push(resolve);
+            return <></>;
+          },
+        });
+        return null;
+      }
+      render(<TransactionHarness />);
+      fireStandardInterrupt([
+        {
+          id: "first",
+          reason: "first tool approval",
+          toolCallId: "call-1",
+        },
+        {
+          id: "second",
+          reason: "second tool approval",
+          toolCallId: "call-2",
+        },
+      ]);
+      const resolve = calls.at(-1)!;
+
+      await act(async () => {
+        await resolve({ approved: true }, "first");
+        await expect(resolve({ approved: true }, "second")).rejects.toBe(
+          addMessageError,
+        );
+      });
+      expect(runAgentMock).not.toHaveBeenCalled();
+      expect(mockAgent.messages).toEqual([]);
+
+      vi.mocked(
+        mockAgent.addMessage as ReturnType<typeof vi.fn>,
+      ).mockImplementation((message: Message) => {
+        (mockAgent.messages as Message[]).push(message);
+      });
+      await act(async () => {
+        await resolve({ approved: false }, "second");
+      });
+
+      expect(runAgentMock).toHaveBeenCalledTimes(1);
+      expect(
+        (mockAgent.messages as Message[]).map((message) =>
+          message.role === "tool" ? message.toolCallId : undefined,
+        ),
+      ).toEqual(["call-1", "call-2"]);
+      errorSpy.mockRestore();
+    });
+
+    it("removes a failed run's tool result before the same control retries", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const runError = new Error("resume failed");
       runAgentMock
@@ -1389,17 +1459,31 @@ describe("useInterrupt", () => {
         return null;
       }
       render(<TransactionHarness />);
-      fireStandardInterrupt([INT]);
+      fireStandardInterrupt([
+        {
+          id: "tool",
+          reason: "tool approval",
+          toolCallId: "call-1",
+        },
+      ]);
       const resolve = calls.at(-1)!;
 
       await act(async () => {
         await expect(resolve({ approved: true })).rejects.toBe(runError);
       });
+      expect(mockAgent.messages).toEqual([]);
       await act(async () => {
         await resolve({ approved: false });
       });
 
       expect(runAgentMock).toHaveBeenCalledTimes(2);
+      expect(mockAgent.messages).toEqual([
+        expect.objectContaining({
+          role: "tool",
+          toolCallId: "call-1",
+          content: JSON.stringify({ approved: false }),
+        }),
+      ]);
       errorSpy.mockRestore();
     });
 

@@ -3,6 +3,9 @@ import { useInterrupt } from "../use-interrupt";
 import type { InterruptResolveFn } from "../../types/interrupt";
 
 type ApprovalDecision = Readonly<{ approved: boolean }>;
+type UnionDecision =
+  | Readonly<{ kind: "approve"; approved: boolean }>
+  | Readonly<{ kind: "reject"; reason: string }>;
 
 // These components are compile-time fixtures. They are intentionally never
 // rendered: the package `check-types` target validates the resolve contracts.
@@ -71,8 +74,49 @@ function TypedInterruptFixture() {
   return null;
 }
 
+function DiscriminatedUnionInterruptFixture() {
+  useInterrupt<UnionDecision>({
+    render: ({ resolve }) => {
+      void resolve({ kind: "approve", approved: true });
+      void resolve({ kind: "reject", reason: "not allowed" });
+
+      const validApprove: Extract<UnionDecision, { kind: "approve" }> = {
+        kind: "approve",
+        approved: false,
+      };
+      const validReject: Extract<UnionDecision, { kind: "reject" }> = {
+        kind: "reject",
+        reason: "policy",
+      };
+      void resolve(validApprove);
+      void resolve(validReject);
+
+      const approveWithExtra = {
+        kind: "approve" as const,
+        approved: true,
+        reason: "undeclared for approve",
+      };
+      // @ts-expect-error each discriminated branch remains exact for variables
+      void resolve(approveWithExtra);
+
+      const rejectWithExtra = {
+        kind: "reject" as const,
+        reason: "not allowed",
+        approved: false,
+      };
+      // @ts-expect-error fields from another branch cannot leak into this branch
+      void resolve(rejectWithExtra);
+
+      return <></>;
+    },
+  });
+
+  return null;
+}
+
 void UntypedInterruptFixture;
 void TypedInterruptFixture;
+void DiscriminatedUnionInterruptFixture;
 
 describe("useInterrupt type contract", () => {
   it("is enforced by the package typecheck", () => {
